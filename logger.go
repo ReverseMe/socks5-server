@@ -73,3 +73,19 @@ func (l *Logger) Debug(format string, args ...interface{}) {
 func (l *Logger) Analyze(format string, args ...interface{}) {
 	l.log("ANALYZE", format, args...)
 }
+
+// GameLog 游戏数据日志（带颜色）
+func (l *Logger) GameLog(colorCode, format string, args ...interface{}) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+
+	message := fmt.Sprintf(format, args...)
+
+	// 写入文件时不包含ANSI转义码
+	l.logger.Printf("%s", message)
+
+	// 输出到控制台时才添加颜色
+	if l.verbose {
+		fmt.Printf("%s%s\033[0m\n", colorCode, message)
+	}
+}
