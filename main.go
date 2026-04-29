@@ -14,8 +14,22 @@ var (
 	verbose    = flag.Bool("v", true, "详细日志输出")
 )
 
+// clearLogFile 清空日志文件
+func clearLogFile(path string) error {
+	file, err := os.OpenFile(path, os.O_TRUNC|os.O_WRONLY|os.O_CREATE, 0644)
+	if err != nil {
+		return err
+	}
+	return file.Close()
+}
+
 func main() {
 	flag.Parse()
+
+	// 清空日志文件
+	if err := clearLogFile(*logFile); err != nil {
+		log.Printf("清空日志文件失败: %v", err)
+	}
 
 	// 初始化日志
 	logger, err := NewLogger(*logFile, *verbose)

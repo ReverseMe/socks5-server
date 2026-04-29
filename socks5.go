@@ -425,17 +425,32 @@ func (s *SOCKS5Server) sendReply(conn net.Conn, rep byte, addr net.Addr) error {
 	return err
 }
 
-// transfer 转发数据并分析
+const (
+	gameHeaderLen = 4  // 头部长度
+	gameLenLen    = 4  // Payload长度字段长度
+	gameMinPacketLen = gameHeaderLen + gameLenLen // 最小包长度
+)
+
+// transfer 转发数据并分析（处理粘包）
 func (s *SOCKS5Server) transfer(src, dst net.Conn, clientAddr, targetAddr, direction string) {
-	buf := make([]byte, 32*1024)
+	buf := make([]byte, 128*1024) // 128KB缓冲区
 	connKey := clientAddr + "<->" + targetAddr
+	
+	// 缓冲区用于累积数据处理粘包（仅用于游戏链接）
+	var buffer []byte
+	isGame := false
 
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
-			_, isGame := s.gameConns.Load(connKey)
+			data := buf[:n]
+			
+			// 检查是否是游戏链接
 			if !isGame {
-				if len(buf[:n]) >= 4 && buf[0] == 0x01 && buf[1] == 0x48 && buf[2] == 0x01 && buf[3] == 0x00 {
+				_, exists := s.gameConns.Load(connKey)
+				if exists {
+					isGame = true
+				} else if len(data) >= 4 && data[0] == 0x01 && data[1] == 0x48 && data[2] == 0x01 && data[3] == 0x00 {
 					s.logger.Info("[%s] 检测到游戏通信链接: %s", clientAddr, connKey)
 					s.gameConns.Store(connKey, true)
 					isGame = true
@@ -443,26 +458,65 @@ func (s *SOCKS5Server) transfer(src, dst net.Conn, clientAddr, targetAddr, direc
 			}
 
 			if isGame {
-				srcAddr := src.RemoteAddr().String()
-				dstAddr := dst.RemoteAddr().String()
-				var directionTag, arrow string
+				// 客户端发送到服务器（->）：需要粘包处理
 				if direction == "->" {
-					directionTag = "SEND"
-					arrow = "->"
-				} else {
-					directionTag = "RECV"
-					arrow = "<-"
-				}
-				s.logger.GameLog("", "[%s] [%s] %s %s %s", time.Now().Format("15:04:05.000"), directionTag, srcAddr, arrow, dstAddr)
-				hexDump := formatHexDump(buf[:n])
-				for _, line := range hexDump {
-					s.logger.GameLog("", "%s", line)
-				}
-			}
+					buffer = append(buffer, data...)
 
-			if _, writeErr := dst.Write(buf[:n]); writeErr != nil {
-				s.logger.Error("[%s] 写入数据失败: %v", clientAddr, writeErr)
-				return
+					for len(buffer) >= gameMinPacketLen {
+						payloadLen := int(binary.LittleEndian.Uint32(buffer[gameHeaderLen : gameHeaderLen+gameLenLen]))
+						totalLen := gameHeaderLen + gameLenLen + payloadLen
+
+						if len(buffer) >= totalLen {
+							packet := buffer[:totalLen]
+							buffer = buffer[totalLen:]
+
+							s.logger.GameLog("", "[%s] [SEND] %s -> %s", time.Now().Format("15:04:05.000"), src.RemoteAddr().String(), dst.RemoteAddr().String())
+							hexDump := formatHexDump(packet)
+							for _, line := range hexDump {
+								s.logger.GameLog("", "%s", line)
+							}
+
+							if _, writeErr := dst.Write(packet); writeErr != nil {
+								s.logger.Error("[%s] 写入数据失败: %v", clientAddr, writeErr)
+								return
+							}
+						} else {
+							break
+						}
+					}
+				} else {
+					// 服务器回包（<-）：也需要粘包处理
+					buffer = append(buffer, data...)
+
+					for len(buffer) >= gameMinPacketLen {
+						payloadLen := int(binary.LittleEndian.Uint32(buffer[gameHeaderLen : gameHeaderLen+gameLenLen]))
+						totalLen := gameHeaderLen + gameLenLen + payloadLen
+
+						if len(buffer) >= totalLen {
+							packet := buffer[:totalLen]
+							buffer = buffer[totalLen:]
+
+							s.logger.GameLog("", "[%s] [RECV] %s <- %s", time.Now().Format("15:04:05.000"), src.RemoteAddr().String(), dst.RemoteAddr().String())
+							hexDump := formatHexDump(packet)
+							for _, line := range hexDump {
+								s.logger.GameLog("", "%s", line)
+							}
+
+							if _, writeErr := dst.Write(packet); writeErr != nil {
+								s.logger.Error("[%s] 写入数据失败: %v", clientAddr, writeErr)
+								return
+							}
+						} else {
+							break
+						}
+					}
+				}
+			} else {
+				// 非游戏链接：直接转发，不缓冲
+				if _, writeErr := dst.Write(data); writeErr != nil {
+					s.logger.Error("[%s] 写入数据失败: %v", clientAddr, writeErr)
+					return
+				}
 			}
 		}
 		if err != nil {
